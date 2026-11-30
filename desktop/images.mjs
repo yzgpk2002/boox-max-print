@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import http from 'node:http';
 import { readWifiConfig, findReceiver } from './wifi.mjs';
 
 export const IMAGE_INTERVALS = Object.freeze([0.1, 0.2, 0.5, 1, 2]);
@@ -14,7 +15,7 @@ export function validateFrame(session, sequence, body, type) {
 }
 
 export class ImageClient {
-  constructor(configPath, locate=findReceiver) { this.configPath=configPath; this.receiver=null; this.checked=0; this.locate=locate; this.connecting=null; }
+  constructor(configPath, locate=findReceiver, record=()=>{}) { this.configPath=configPath; this.receiver=null; this.checked=0; this.locate=locate; this.connecting=null; this.record=record; }
   async connect() {
     if(this.connecting)return this.connecting;
     this.connecting=this.resolveConnection();
@@ -31,14 +32,33 @@ export class ImageClient {
     }
     return {config,receiver:this.receiver};
   }
-  async request(endpoint, method='GET', body, headers={}) {
+  async request(endpoint, method='GET', body, headers={}, onSent) {
     const {config,receiver}=await this.connect();
     let response;
     try {
-      response=await fetch(`http://${receiver.host}:${config.port??8632}/images/${endpoint}`,{
+      const url=`http://${receiver.host}:${config.port??8632}/images/${endpoint}`;
+      const options={
         method,redirect:'error',signal:AbortSignal.timeout(15000),
-        headers:{Authorization:`Bearer ${config.token}`,...headers},body
-      });
+        headers:{Authorization:`Bearer ${config.token}`,...headers}
+      };
+      if(onSent){
+        // 'finish' means the entire body was handed to the local TCP stack.
+        response=await new Promise((resolve,reject)=>{
+          const req=http.request(url,options,res=>{
+            const chunks=[];let length=0;
+            res.on('error',reject);
+            res.on('data',chunk=>{
+              length+=chunk.length;
+              if(length>65536){res.destroy(new Error('Oversized image receipt'));return;}
+              chunks.push(chunk);
+            });
+            res.on('end',()=>resolve({ok:res.statusCode===200,status:res.statusCode,json:()=>JSON.parse(Buffer.concat(chunks).toString('utf8'))}));
+          });
+          req.once('error',reject);
+          req.once('finish',onSent);
+          req.end(body);
+        });
+      }else response=await fetch(url,{...options,body});
     } catch(error) {this.receiver=null;throw error;}
     const result=await response.json();
     if(!response.ok){const error=new Error(result.error??`Receiver error ${response.status}`);error.status=response.status;throw error;}
@@ -57,8 +77,16 @@ export class ImageClient {
   async send(session,sequence,body,type='image/png') {
     validateFrame(session,sequence,body,type);
     const sha256=createHash('sha256').update(body).digest('hex');
-    const result=await this.request('frame','POST',body,{'Content-Type':type,'Content-Length':String(body.length),'X-Image-Session':session,'X-Image-Sequence':String(sequence),'X-Content-Sha256':sha256});
-    if(result.session!==session || result.sequence!==sequence || result.sha256!==sha256 || result.bytes!==body.length || result.accepted!==true)throw new Error('Image receipt verification failed');
-    return result;
+    const frame={session,sequence,bytes:body.length,sha256};
+    this.record('frames','attempt',frame);
+    try {
+      const result=await this.request('frame','POST',body,{'Content-Type':type,'Content-Length':String(body.length),'X-Image-Session':session,'X-Image-Sequence':String(sequence),'X-Content-Sha256':sha256},()=>this.record('frames','sent',frame));
+      if(result.session!==session || result.sequence!==sequence || result.sha256!==sha256 || result.bytes!==body.length || result.accepted!==true)throw new Error('Image receipt verification failed');
+      this.record('frames','ack',frame);
+      return result;
+    }catch(error){
+      this.record('frames','failed',{...frame,status:error.status,reason:String(error.cause?.code??error.code??error.message).slice(0,160)});
+      throw error;
+    }
   }
 }

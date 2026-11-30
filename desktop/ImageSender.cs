@@ -11,8 +11,8 @@ using System.Collections.Generic;
 using System.Web.Script.Serialization;
 using System.Runtime.InteropServices;
 
-[assembly:System.Reflection.AssemblyVersion("0.5.10.0")]
-[assembly:System.Reflection.AssemblyFileVersion("0.5.10.0")]
+[assembly:System.Reflection.AssemblyVersion("0.6.0.0")]
+[assembly:System.Reflection.AssemblyFileVersion("0.6.0.0")]
 
 namespace BooxImages {
     static class Program {
@@ -33,6 +33,11 @@ namespace BooxImages {
         }
         [STAThread] static void Main(string[] args) {
             SetProcessDPIAware();Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);
+            if(Array.IndexOf(args,"--exit")>=0){
+                try{using(var quit=System.Threading.EventWaitHandle.OpenExisting(ActivationName+".Exit"))quit.Set();}
+                catch(System.Threading.WaitHandleCannotBeOpenedException){}
+                return;
+            }
             bool created;using(var mutex=new System.Threading.Mutex(true,InstanceName,out created)) {
                 bool owns=created;
                 if(!created){
@@ -41,28 +46,88 @@ namespace BooxImages {
                     try{owns=mutex.WaitOne(500);}catch(System.Threading.AbandonedMutexException){owns=true;}
                     if(!owns){MessageBox.Show("\u539f\u53d1\u9001\u5668\u672a\u54cd\u5e94\u6253\u5f00\u8bf7\u6c42\u3002\u8bf7\u5728\u4efb\u52a1\u7ba1\u7406\u5668\u7ed3\u675f BooxImages \u540e\u91cd\u65b0\u6253\u5f00\u3002","BOOX Max Images");return;}
                 }
-                try {using(var form=new SenderForm())using(var activation=new WindowActivation(form,ActivationName)){form.EnforceProcessExit=true;Application.Run(form);form.LogLifecycle("message loop ended");}}catch(Exception e){MessageBox.Show(e.Message,"BOOX Max Images");}
+                try {
+                    string root=Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,".."));
+                    EnsureImageBridge(root);
+                    using(var form=new SenderForm())
+                    using(var activation=new WindowActivation(form,ActivationName))
+                    using(var printer=new AppPrinter(root,form.SetPrinterStatus)) {
+                        form.EnforceProcessExit=true;Application.Run(form);form.LogLifecycle("message loop ended");
+                    }
+                }catch(Exception e){MessageBox.Show(e.Message,"BOOX Max Images");}
                 finally{if(owns)mutex.ReleaseMutex();}
             }
             // Native/COM libraries may retain foreground threads after the WinForms loop ends.
             Environment.Exit(0);
         }
+        static void EnsureImageBridge(string root){
+            var info=new System.Diagnostics.ProcessStartInfo("powershell.exe",
+                "-NoProfile -ExecutionPolicy Bypass -File \""+Path.Combine(root,"tools","start-images.ps1")+"\" -ServiceOnly");
+            info.WorkingDirectory=root;info.UseShellExecute=false;info.CreateNoWindow=true;
+            using(var bridge=System.Diagnostics.Process.Start(info)){
+                if(!bridge.WaitForExit(25000)||bridge.ExitCode!=0)throw new IOException("图片服务启动失败，请查看 logs/images-error.log。");
+            }
+        }
+    }
+    // The write end belongs exclusively to the primary GUI. Windows closes it even on a crash.
+    sealed class AppPrinter : IDisposable {
+        readonly string root;
+        readonly Action<string> show;
+        readonly Timer retry=new Timer { Interval=5000 };
+        System.Diagnostics.Process child;
+        volatile bool ready;
+        string lastStatus;
+        internal AppPrinter(string root,Action<string> show){
+            this.root=root;this.show=show;
+            retry.Tick+=delegate{Check();};Check();retry.Start();
+        }
+        void Check(){
+            string status;
+            try{
+                if(child==null||child.HasExited){
+                    bool restarting=child!=null;
+                    Release();
+                    var info=new System.Diagnostics.ProcessStartInfo("node.exe","\""+Path.Combine(root,"desktop","server.mjs")+"\" --app-owned");
+                    info.WorkingDirectory=root;info.UseShellExecute=false;info.CreateNoWindow=true;
+                    info.RedirectStandardInput=true;info.RedirectStandardOutput=true;
+                    var next=new System.Diagnostics.Process { StartInfo=info };
+                    child=next;
+                    next.OutputDataReceived+=delegate(object sender,System.Diagnostics.DataReceivedEventArgs e){
+                        if(e.Data=="READY" && child==sender)ready=true;
+                    };
+                    next.Start();next.BeginOutputReadLine();
+                    if(restarting){show("打印服务意外停止，正在重试；详见 logs/printer-error.log");lastStatus=null;return;}
+                }
+                status=ready?"打印已就绪，可在应用中选择 BOOX Max":"正在启动打印服务…";
+            }catch(Exception e){Release();status="打印服务启动失败，将重试："+e.Message;}
+            if(status!=lastStatus){show(status);lastStatus=status;}
+        }
+        void Release(){
+            var old=child;child=null;ready=false;if(old==null)return;
+            try{old.StandardInput.Close();}catch(InvalidOperationException){}
+            old.Dispose();
+        }
+        public void Dispose(){retry.Dispose();Release();}
     }
     // Named events work even when the main window and notification icon are hidden.
     sealed class WindowActivation:IDisposable {
-        readonly System.Threading.EventWaitHandle request,ack;
-        readonly System.Threading.RegisteredWaitHandle registration;
+        readonly System.Threading.EventWaitHandle request,ack,quit;
+        readonly System.Threading.RegisteredWaitHandle registration,quitRegistration;
         volatile bool disposed;
         internal WindowActivation(SenderForm form,string name) {
             request=new System.Threading.EventWaitHandle(false,System.Threading.EventResetMode.AutoReset,name);
             ack=new System.Threading.EventWaitHandle(false,System.Threading.EventResetMode.AutoReset,name+".Ack");
+            quit=new System.Threading.EventWaitHandle(false,System.Threading.EventResetMode.AutoReset,name+".Exit");
             IntPtr handle=form.Handle;
+            quitRegistration=System.Threading.ThreadPool.RegisterWaitForSingleObject(quit,delegate{
+                try{if(!disposed)form.BeginInvoke((Action)delegate{form.RequestExit("exit command");});}catch(InvalidOperationException){}
+            },null,System.Threading.Timeout.Infinite,false);
             registration=System.Threading.ThreadPool.RegisterWaitForSingleObject(request,delegate(object state,bool timedOut){
                 if(disposed)return;
                 try{form.BeginInvoke((Action)delegate{if(disposed||form.IsDisposed)return;if(form.RecoverWindow()&&!disposed)ack.Set();});}catch(InvalidOperationException){}
             },null,System.Threading.Timeout.Infinite,false);
         }
-        public void Dispose(){disposed=true;registration.Unregister(null);request.Dispose();ack.Dispose();}
+        public void Dispose(){disposed=true;registration.Unregister(null);quitRegistration.Unregister(null);request.Dispose();ack.Dispose();quit.Dispose();}
     }
     sealed class Frame {
         internal byte[] Bytes;internal string Hash,Session;internal long Sequence;internal int Generation,CaptureKind;
@@ -88,6 +153,8 @@ namespace BooxImages {
         readonly Icon appIcon,trayIcon;
         readonly Label status=new Label(),regionLabel=new Label();
         readonly Label networkLabel=new Label();
+        readonly Label printStatus=new Label {AutoSize=true,Anchor=AnchorStyles.Right};
+        internal void SetPrinterStatus(string value){printStatus.Text=value;}
         readonly Button pairButton=new Button();
         bool networkPolling,pairPending;DateTime nextNetwork;
         readonly PictureBox preview=new PictureBox();
@@ -118,6 +185,9 @@ namespace BooxImages {
             var layout=new TableLayoutPanel {Dock=DockStyle.Fill,ColumnCount=1,RowCount=11,Padding=new Padding(15)};
             foreach(int height in new int[]{42,44,44,44,44,44,30,38})layout.RowStyles.Add(new RowStyle(SizeType.Absolute,height));layout.RowStyles.Add(new RowStyle(SizeType.Percent,100));layout.RowStyles.Add(new RowStyle(SizeType.Absolute,66));layout.RowStyles.Add(new RowStyle(SizeType.Absolute,62));Controls.Add(layout);
             var heading=new Label {Text="\u628a\u7535\u8111\u753b\u9762\u6216\u56fe\u7247\u53d1\u9001\u5230 BOOX",Dock=DockStyle.Fill,Font=new Font(Font.FontFamily,15,FontStyle.Bold)};layout.Controls.Add(heading);
+            var titleBar=new TableLayoutPanel {Dock=DockStyle.Fill,ColumnCount=2,RowCount=1};
+            titleBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));titleBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            layout.Controls.Remove(heading);titleBar.Controls.Add(heading);titleBar.Controls.Add(printStatus);layout.Controls.Add(titleBar,0,0);
             var actions=new FlowLayoutPanel {Dock=DockStyle.Fill};layout.Controls.Add(actions);
             Add(actions,"\u9009\u62e9\u56fe\u7247",async delegate {await SendFile();});
             Add(actions,"\u6574\u5c4f",async delegate {if(controlling||closing||pairPending)return;await Pause();captureWindow=false;fullScreen=true;UseFullScreen();SaveSettings();});

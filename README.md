@@ -4,7 +4,7 @@
 
 ![BOOX 图片发送器图标](desktop/assets/boox-images.png)
 
-当前基线 **0.5.10**：Windows 图片发送器 0.5.10.0，Android 接收器保持 0.5.6。公开仓库提供源码与构建工具，不包含个人配对、签名密钥、打印文件或编译产物。
+当前版本 **0.6.0**。Windows 图片发送器集成打印服务，Android 接收器支持定时停止。公开仓库提供源码与构建工具。
 
 ## 两种用途
 
@@ -55,7 +55,9 @@ node --test tests/*.test.mjs
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/build-images.ps1
 ```
 
-首次安装打印队列运行 `Install-Printer.cmd`，按系统提示授权；以后从应用打印菜单选择 BOOX Max。手动恢复服务用 `Start-Printer.cmd`。登录自启动由 `tools/install-startup.ps1` 创建。
+首次安装打印队列运行 `Install-Printer.cmd`，按系统提示授权。以后打开 **BOOX Max 图片发送**（`Start-Images.cmd` 或 `dist/BooxImages.exe`），看到“打印已就绪”即可在浏览器或其他应用中打印到 **BOOX Max**。软件在托盘中时也可打印，选择“退出”后停止接受新任务。旧入口 `Start-Printer.cmd` 也会打开同一个软件。
+
+BOOX 接收应用里可设置“无线打印和投屏 · 自动停止”。默认空闲 15 分钟，可选 1、5、15、30、60、120 分钟，也可选择“从启动接收时计时”或“一直开启”。选好后点“保存停止时间”。收到 PDF、新图片或有效投屏控制会刷新空闲计时，电脑查询连接状态不会续时。到时会等当前传输完成再停止接收，之后可在 BOOX 上点“启动接收”。
 
 图片发送运行 `Start-Images.cmd`，选方向与增强后点“开始自动”。勾选“显示光标”可叠加当前指针，默认关闭。运行时会收至托盘，双击图标打开；打开软件不会自动截图或翻页。BOOX 图片页面可暂停、适合宽度、放大、拖动、旋转、全局刷新和主动保存。
 

@@ -7,6 +7,7 @@ import path from 'node:path';
 import { once } from 'node:events';
 import { createHash, createHmac } from 'node:crypto';
 import { ImageClient, validateFrame, IMAGE_INTERVALS, DEFAULT_IMAGE_INTERVAL } from '../desktop/images.mjs';
+import {frameJournal,decodeJournalRows} from '../desktop/frame-journal.mjs';
 
 test('image discovery persists router change and shares concurrent connection checks',async t=>{
   const folder=await fs.mkdtemp(path.join(os.tmpdir(),'boox-reconnect-'));
@@ -45,7 +46,7 @@ test('image session checks identity, frame receipts, pause errors, and permits r
   server.listen(0,'127.0.0.1');await once(server,'listening');config.port=server.address().port;
   const configPath=path.join(folder,'wifi.json');await fs.writeFile(configPath,JSON.stringify(config));
   t.after(async()=>{server.closeAllConnections();await new Promise(r=>server.close(r));await fs.rm(folder,{recursive:true,force:true});});
-  const client=new ImageClient(configPath);await client.control('start',session);
+  const client=new ImageClient(configPath,undefined,frameJournal(folder));await client.control('start',session);
   await client.send(session,1,png);await client.send(session,1,png);assert.equal(frames,2);
   await client.control('pause',session);await assert.rejects(client.send(session,2,png),e=>e.status===409);
   const rotated=await client.control('orientation',session,'landscape');assert.equal(rotated.orientation,'landscape');assert.equal(rotated.paused,true);
@@ -62,4 +63,31 @@ test('image session checks identity, frame receipts, pause errors, and permits r
   assert.throws(()=>validateFrame(session,0,png,'image/png'));
   assert.throws(()=>validateFrame(session,1,Buffer.alloc(20),'image/png'));
   assert.deepEqual(IMAGE_INTERVALS,[0.1,0.2,0.5,1,2]);assert.equal(DEFAULT_IMAGE_INTERVAL,0.5);
+  const entries=(await fs.readFile(path.join(folder,'image-frames.jsonl'),'utf8')).trim().split('\n').map(JSON.parse);
+  assert.deepEqual(entries.filter(e=>e.sequence===1).map(e=>e.event),['attempt','sent','ack','attempt','sent','ack']);
+  assert.deepEqual(entries.filter(e=>e.sequence===2).map(e=>e.event),['attempt','sent','failed','attempt','sent','failed']);
+  assert.equal(entries.find(e=>e.event==='failed').status,409);
+  assert.ok(entries.every(e=>e.session===session && e.sha256===createHash('sha256').update(png).digest('hex')));
+});
+
+test('diagnostic journals survive reopening and rotate independently of network history',async t=>{
+  const folder=await fs.mkdtemp(path.join(os.tmpdir(),'boox-journal-'));
+  t.after(()=>fs.rm(folder,{recursive:true,force:true}));
+  const write=frameJournal(folder,1);
+  write('frames','sent',{sequence:1});write('network','pc-wifi',{status:'disconnected'});
+  frameJournal(folder,1)('frames','ack',{sequence:1});
+  assert.equal(JSON.parse(await fs.readFile(path.join(folder,'image-frames.jsonl.1'))).event,'sent');
+  assert.equal(JSON.parse(await fs.readFile(path.join(folder,'image-frames.jsonl'))).event,'ack');
+  assert.equal(JSON.parse(await fs.readFile(path.join(folder,'image-network.jsonl'))).status,'disconnected');
+});
+
+test('USB journal collection preserves split UTF-8 and detects missing blocks or interrupted export',()=>{
+  const bytes=Buffer.from('网络');
+  const first='Row: 0 part=0, data='+bytes.subarray(0,1).toString('base64')+'\r\r\n';
+  const second='Row: 1 part=1, data='+bytes.subarray(1).toString('base64')+'\n';
+  const end='Row: 2 part=-1, data=END\n';
+  assert.equal(decodeJournalRows(first+second+end,'network'),'网络');
+  assert.equal(decodeJournalRows(end,'empty'),'');
+  assert.throws(()=>decodeJournalRows(first+second,'network'),/Incomplete/);
+  assert.throws(()=>decodeJournalRows(second+end,'network'),/Invalid/);
 });

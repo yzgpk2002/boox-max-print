@@ -1,5 +1,13 @@
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path $PSScriptRoot -Parent
+$exe=Join-Path $projectRoot 'dist\BooxImages.exe'
+$sender=Get-Process BooxImages -ErrorAction SilentlyContinue | Where-Object Path -eq $exe
+if($sender -and [version](Get-Item $exe).VersionInfo.FileVersion -ge [version]'0.6.0.0'){
+    Start-Process -FilePath $exe -ArgumentList '--exit' -WindowStyle Hidden -Wait
+    foreach($app in $sender){if(!$app.WaitForExit(10000)){throw 'Exit the sender using its tray menu.'}}
+    Write-Output 'BOOX Max Images closed. Its printer stops after accepted jobs finish.'
+    return
+}
 $pidFile = Join-Path $projectRoot 'logs\printer.pid'
 if (!(Test-Path -LiteralPath $pidFile)) { Write-Output 'No BOOX printer process recorded.'; exit 0 }
 $printerProcessId = [int](Get-Content -LiteralPath $pidFile)

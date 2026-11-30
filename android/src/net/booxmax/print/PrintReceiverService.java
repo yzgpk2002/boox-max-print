@@ -27,6 +27,23 @@ public class PrintReceiverService extends Service {
     private WifiManager.WifiLock wifiLock;
     private PowerManager.WakeLock wakeLock;
     private Handler main;
+    private final ReceiverTimeout timeout=new ReceiverTimeout(SystemClock.elapsedRealtime());
+    private final Runnable checkTimeout=new Runnable(){public void run(){
+        if(!alive)return;
+        long delay=timeout.nextCheck(SystemClock.elapsedRealtime());
+        if(delay==0){
+            BootReceiver.timedOut(PrintReceiverService.this);
+            status="已按设定时间停止，可点“启动接收”重新开启";
+            stopSelf();
+        }else if(delay!=Long.MAX_VALUE)main.postDelayed(this,delay);
+    }};
+    private void scheduleTimeout(){
+        SharedPreferences prefs=getSharedPreferences("printer",0);
+        timeout.configure(prefs.getInt("stopMode",ReceiverTimeout.IDLE),prefs.getInt("stopMinutes",ReceiverTimeout.DEFAULT_MINUTES));
+        main.removeCallbacks(checkTimeout);
+        checkTimeout.run();
+    }
+    private FrameJournal journal;
     private String token,deviceId;
     private final Semaphore imageUpload=new Semaphore(1);
     private final Object pdfCommitLock=new Object();
@@ -48,7 +65,7 @@ public class PrintReceiverService extends Service {
     @Override public IBinder onBind(Intent intent){return null;}
     @Override public void onCreate(){
         super.onCreate(); main=new Handler(Looper.getMainLooper());
-        if(!getSharedPreferences("printer",0).getBoolean("enabled",false)){stopSelf();return;}
+        if(!BootReceiver.enabled(this)){stopSelf();return;}
         token=getSharedPreferences("printer",0).getString("token","");
         deviceId=getSharedPreferences("printer",0).getString("deviceId","");
         if(token.length()!=64){status="\u7b49\u5f85\u7535\u8111\u914d\u5bf9";stopSelf();return;}
@@ -57,6 +74,7 @@ public class PrintReceiverService extends Service {
         Notification notification=new Notification.Builder(this).setSmallIcon(android.R.drawable.stat_sys_upload)
             .setContentTitle("BOOX Max \u65e0\u7ebf\u63a5\u6536").setContentText("\u7b49\u5f85 PDF / \u56fe\u7247\uff0c\u70b9\u51fb\u7ba1\u7406").setContentIntent(pending).setOngoing(true).build();
         startForeground(8632,notification);
+        journal=new FrameJournal(this);journal.start();
         wakeLock=((PowerManager)getSystemService(POWER_SERVICE)).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"BooxMaxPrint:receive");wakeLock.acquire();
         wifiLock=((WifiManager)getApplicationContext().getSystemService(WIFI_SERVICE)).createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF,"BooxMaxPrint");wifiLock.acquire();
         alive=true;
@@ -65,7 +83,8 @@ public class PrintReceiverService extends Service {
         new Thread(new Runnable(){public void run(){discover();}},"PDF discovery").start();
     }
     @Override public int onStartCommand(Intent intent,int flags,int startId){
-        if(!getSharedPreferences("printer",0).getBoolean("enabled",false)){stopSelf();return START_NOT_STICKY;}
+        if(!BootReceiver.enabled(this)||!alive){stopSelf();return START_NOT_STICKY;}
+        scheduleTimeout();
         return START_STICKY;
     }
     private void listen(){
@@ -100,6 +119,7 @@ public class PrintReceiverService extends Service {
     }
     private void handle(Socket socket){
         File temporary=null;
+        boolean transfer=false,success=false;
         try{
             InputStream in=new BufferedInputStream(socket.getInputStream());OutputStream out=socket.getOutputStream();
             String[] request=line(in).split(" ");if(request.length!=3)throw new IOException("Bad request");
@@ -112,11 +132,17 @@ public class PrintReceiverService extends Service {
                 String challenge=request[1].substring("/health?challenge=".length());
                 if(!challenge.matches("[0-9a-f]{32}"))throw new IOException("Bad challenge");
                 Mac mac=Mac.getInstance("HmacSHA256");mac.init(new SecretKeySpec(token.getBytes("UTF-8"),"HmacSHA256"));
-                respond(out,200,new JSONObject().put("deviceId",deviceId).put("proof",hex(mac.doFinal((deviceId+":"+challenge).getBytes("UTF-8")))).put("ready",Environment.MEDIA_MOUNTED.equals(Environment.getExternalStorageState())).put("images",true).put("version","0.5.6"));return;
+                respond(out,200,new JSONObject().put("deviceId",deviceId).put("proof",hex(mac.doFinal((deviceId+":"+challenge).getBytes("UTF-8")))).put("ready",Environment.MEDIA_MOUNTED.equals(Environment.getExternalStorageState())).put("images",true).put("version","0.6.0"));return;
             }
             String authorization=headers.get("authorization");
             if(authorization==null||!MessageDigest.isEqual(authorization.getBytes("UTF-8"),("Bearer "+token).getBytes("UTF-8"))){respond(out,401,new JSONObject().put("error","Pairing required"));return;}
-            if(request[1].startsWith("/images/")){handleImage(request,headers,in,out);return;}
+            boolean imageWrite="POST".equals(request[0]) && ("/images/frame".equals(request[1]) || "/images/control".equals(request[1]));
+            boolean pdfWrite="POST".equals(request[0]) && request[1].matches("/jobs/BOOX-[0-9]{14}-[0-9]+\\.pdf");
+            if(imageWrite||pdfWrite){
+                transfer=timeout.begin(SystemClock.elapsedRealtime());
+                if(!transfer){respond(out,503,new JSONObject().put("error","Receiver timer expired"));return;}
+            }
+            if(request[1].startsWith("/images/")){success=handleImage(request,headers,in,out);return;}
             if(!request[0].equals("POST")||!request[1].matches("/jobs/BOOX-[0-9]{14}-[0-9]+\\.pdf")){respond(out,404,new JSONObject().put("error","Unknown endpoint"));return;}
             if(headers.containsKey("transfer-encoding")){respond(out,411,new JSONObject().put("error","Content-Length required"));return;}
             long length=Long.parseLong(headers.get("content-length"));
@@ -163,10 +189,11 @@ public class PrintReceiverService extends Service {
                 wasOpened=receipts.getBoolean(name,false);
                 if(!wasOpened){openPdf(destination);if(!receipts.edit().putBoolean(name,true).commit())throw new IOException("PDF opened; receipt persistence failed");}
             }
+            success=true;
             status="\u5df2\u63a5\u6536\uff1a"+destination.getName();
             respond(out,200,new JSONObject().put("deviceId",deviceId).put("bytes",length).put("sha256",sha256).put("path",destination.getAbsolutePath()).put("opened",true).put("duplicate",wasOpened));
         }catch(Exception e){status=e.getMessage();try{respond(socket.getOutputStream(),500,new JSONObject().put("error",e.getMessage()));}catch(Exception ignored){}}
-        finally{if(temporary!=null)temporary.delete();clients.remove(socket);try{socket.close();}catch(Exception ignored){}}
+        finally{if(transfer)timeout.finish(SystemClock.elapsedRealtime(),success);if(temporary!=null)temporary.delete();clients.remove(socket);try{socket.close();}catch(Exception ignored){}}
     }
     private void openPdf(final File file)throws Exception{
         final CountDownLatch done=new CountDownLatch(1);final Exception[] failure=new Exception[1];
@@ -193,11 +220,11 @@ public class PrintReceiverService extends Service {
         while(offset<bytes.length){int n=in.read(bytes,offset,bytes.length-offset);if(n<0)throw new EOFException("Image interrupted");offset+=n;}
         return bytes;
     }
-    private void handleImage(String[] request,Map<String,String> headers,InputStream in,OutputStream out)throws Exception {
+    private boolean handleImage(String[] request,Map<String,String> headers,InputStream in,OutputStream out)throws Exception {
         if("GET".equals(request[0]) && "/images/state".equals(request[1])) {
-            respond(out,200,onMain(new Callable<JSONObject>(){public JSONObject call()throws Exception{return ImageSession.state().put("deviceId",deviceId).put("wifiSsid",wifiName(PrintReceiverService.this));}}));return;
+            respond(out,200,onMain(new Callable<JSONObject>(){public JSONObject call()throws Exception{return ImageSession.state().put("deviceId",deviceId).put("wifiSsid",wifiName(PrintReceiverService.this));}}));return false;
         }
-        if(!"POST".equals(request[0])){respond(out,404,new JSONObject().put("error","Unknown image endpoint"));return;}
+        if(!"POST".equals(request[0])){respond(out,404,new JSONObject().put("error","Unknown image endpoint"));return false;}
         if("/images/control".equals(request[1])) {
             final JSONObject body=new JSONObject(new String(imageBody(headers,in,4096),"UTF-8"));
             try {respond(out,200,onMain(new Callable<JSONObject>(){public JSONObject call()throws Exception{
@@ -206,22 +233,26 @@ public class PrintReceiverService extends Service {
                     ImageSession.goHome(PrintReceiverService.this);
                 }else ImageSession.control(body.getString("action"),body.getString("session"),body.optString("orientation",""),body.optInt("fullRefreshEvery",-1));
                 return ImageSession.state().put("deviceId",deviceId);
-            }}));}
-            catch(Exception e){respond(out,409,new JSONObject().put("error",e.getMessage()));}return;
+            }}));return true;}
+            catch(Exception e){respond(out,409,new JSONObject().put("error",e.getMessage()));}return false;
         }
-        if(!"/images/frame".equals(request[1])){respond(out,404,new JSONObject().put("error","Unknown image endpoint"));return;}
-        if(!imageUpload.tryAcquire()){respond(out,429,new JSONObject().put("error","Image receiver busy"));return;}
+        if(!"/images/frame".equals(request[1])){respond(out,404,new JSONObject().put("error","Unknown image endpoint"));return false;}
+        if(!imageUpload.tryAcquire()){respond(out,429,new JSONObject().put("error","Image receiver busy"));return false;}
         android.graphics.Bitmap decoded=null;
+        final String session=headers.get("x-image-session"),sha=headers.get("x-content-sha256");
+        long pendingSequence=0;int receivedBytes=0;
         try {
-            final String session=headers.get("x-image-session"),sha=headers.get("x-content-sha256");
             final long sequence=Long.parseLong(headers.get("x-image-sequence"));
             if(session==null || !session.matches("[0-9a-f]{32}") || sha==null || !sha.matches("[0-9a-f]{64}") || sequence<1)throw new IOException("Invalid image metadata");
             String type=headers.get("content-type");if(!"image/png".equals(type)&&!"image/jpeg".equals(type))throw new IOException("PNG or JPEG required");
+            pendingSequence=sequence;
             final byte[] body=imageBody(headers,in,8*1024*1024);
+            receivedBytes=body.length;
+            if(!sha.equals(hex(MessageDigest.getInstance("SHA-256").digest(body))))throw new IOException("Image checksum mismatch");
+            journal.frame("received",session,sequence,sha,body.length,null);
             // Drain the bounded request before rejecting a paused frame. Closing
             // a socket with unread upload bytes can reset TCP and lose the reply.
             onMain(new Callable<JSONObject>(){public JSONObject call()throws Exception{if(!session.equals(ImageSession.id)||ImageSession.paused)throw new IOException("Image session paused or changed");return ImageSession.state();}});
-            if(!sha.equals(hex(MessageDigest.getInstance("SHA-256").digest(body))))throw new IOException("Image checksum mismatch");
             android.graphics.BitmapFactory.Options bounds=new android.graphics.BitmapFactory.Options();bounds.inJustDecodeBounds=true;
             android.graphics.BitmapFactory.decodeByteArray(body,0,body.length,bounds);
             if(bounds.outWidth<1||bounds.outHeight<1||bounds.outWidth>16384||bounds.outHeight>16384||(long)bounds.outWidth*bounds.outHeight>16000000||!type.equals(bounds.outMimeType))throw new IOException("Invalid image dimensions or format");
@@ -233,10 +264,17 @@ public class PrintReceiverService extends Service {
                 boolean changed=ImageSession.commit(PrintReceiverService.this,session,sequence,sha,bitmap);
                 return ImageSession.state().put("deviceId",deviceId).put("accepted",true).put("bytes",body.length).put("duplicate",!changed);
             }});
-            respond(out,200,receipt);
-        }catch(OutOfMemoryError e){respond(out,413,new JSONObject().put("error","Image exceeds device memory"));}
-        catch(Exception e){respond(out,409,new JSONObject().put("error",e.getMessage()));}
+            journal.frame("accepted",session,sequence,sha,body.length,null);
+            respond(out,200,receipt);return true;
+        }catch(OutOfMemoryError e){
+            if(pendingSequence>0)journal.frame("error",session,pendingSequence,sha,receivedBytes,"OutOfMemoryError");
+            respond(out,413,new JSONObject().put("error","Image exceeds device memory"));
+        }catch(Exception e){
+            if(pendingSequence>0)journal.frame("error",session,pendingSequence,sha,receivedBytes,e.getMessage());
+            respond(out,409,new JSONObject().put("error",e.getMessage()));
+        }
         finally{imageUpload.release();}
+        return false;
     }
     private static String hash(File file)throws Exception{
         MessageDigest digest=MessageDigest.getInstance("SHA-256");FileInputStream in=new FileInputStream(file);byte[] buffer=new byte[32768];int n;
@@ -249,10 +287,13 @@ public class PrintReceiverService extends Service {
     }
     @Override public void onDestroy(){
         alive=false;running=false;
+        main.removeCallbacks(checkTimeout);
+        ImageSession.pause("service-stopped");
         try{if(server!=null)server.close();}catch(Exception ignored){}
         if(discovery!=null)discovery.close();
         synchronized(clients){for(Socket client:clients)try{client.close();}catch(Exception ignored){}clients.clear();}
         if(workers!=null)workers.shutdownNow();
+        if(journal!=null)journal.stop();
         if(wifiLock!=null&&wifiLock.isHeld())wifiLock.release();
         if(wakeLock!=null&&wakeLock.isHeld())wakeLock.release();
         stopForeground(true);super.onDestroy();

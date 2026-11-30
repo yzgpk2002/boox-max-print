@@ -1,5 +1,34 @@
 # 维护、日志与排障
 
+## 0.6.0 的打印入口与 BOOX 停止计时
+
+日常打开 `Start-Images.cmd` 或 `dist/BooxImages.exe`。窗口右上角显示打印状态。托盘退出或 `Stop-Printer.cmd` 会关闭发送器并停止接受新的电脑打印任务，已接收的 PDF 继续投递。原有 Windows 打印队列和配对可直接沿用。
+
+升级旧安装时，等队列清空，退出旧发送器并停止旧的独立打印服务，再替换程序。运行 `tools/remove-startup.ps1` 可移除旧的登录启动快捷方式。若主动选择登录时打开整套图片软件，可运行 `tools/install-startup.ps1`。
+
+BOOX 上点“保存停止时间”后生效。固定计时以本次启动接收为起点。到时停止无线接收并保留已有 PDF 和最近显示的图片。当次开机期间 Wi-Fi 重连不会重新启动接收。可手动点“启动接收”，下次开机仍按原开机接收设置启动。
+
+## 图片卡住后收集两端日志
+
+接收端 0.5.11 和新版电脑图片服务自动记录。画面停住时记下大致时间，将 BOOX 接回 USB。即使已经重启，也可在 Android 启动并识别 USB 调试后执行以下命令。电脑端日志先归档，BOOX 日志通过仅允许系统调试权限访问的独立进程导出。若 Android 本身无响应，仍会保留电脑端记录。
+
+```powershell
+node tools/collect-frame-logs.mjs
+```
+
+先打开 `logs/incident-*/summary.json`，查看电脑最后发出和确认的帧、BOOX 最后收到和提交的帧，以及两端最近的 Wi-Fi 状态。同目录保存了当时导出的原始记录。以相同的 `session`、`sequence` 和 `sha256` 比对。电脑 `at` 使用 UTC，BOOX 的 `atMs` 为 Unix 毫秒，`uptimeMs` 为本次开机经过的毫秒数。
+
+| 记录 | 含义 |
+| --- | --- |
+| 电脑 `attempt / sent` | 开始尝试发送 / 整个请求已交给电脑的网络栈。 |
+| BOOX `received / accepted` | 收齐并校验通过 / 已解码并提交到图片界面。物理墨水屏刷新仍需另外观察。 |
+| 电脑 `ack / failed` | 回执中的设备、帧号、长度和摘要通过验证 / 发送或回执验证失败。 |
+| 网络日志 | 电脑约每 10 秒检查 Wi-Fi，记录变化及约 30 秒一次的心跳。BOOX 记录连接广播和 30 秒心跳，并在帧记录中附上最近的无线状态、采样时间和已连接时的信号强度。 |
+
+若 BOOX 有 `accepted` 而电脑缺少 `ack`，该帧已提交到界面，可从回执与网络继续查。若电脑有 `sent` 而 BOOX 缺少 `received`，请对照两端网络心跳。整机冻结、突然断电和日志写入失败都可能造成记录空白。
+
+电脑帧和网络日志各保留两个约 2 MiB 的文件。BOOX 在应用内部存储中按约 512 KiB 轮换，并在新服务首次记录帧时保留上一轮服务的最后一个帧文件。请尽早收集。日志含 Wi-Fi 名称、帧摘要和时间，不保存截图内容或配对密钥。
+
 ## 新选项排查
 
 0.5.6 底部显示“电脑 Wi-Fi / BOOX Wi-Fi / 连接状态”。同名网络不代替认证结果；有线电脑没有 Wi-Fi 名称也可以连接。Windows 不允许读取名称时显示“无法读取（系统权限）”，不会自动更改隐私设置；BOOX 离线时保留名称会明确标为“上次”。
@@ -39,7 +68,7 @@ Wi-Fi 移动范围：在路由器覆盖内、电脑开机且发送器运行、BO
 | `.local/storage-reserve-baseline.json` | 专用迁移基线与恢复阶段 | 只在执行迁移脚本时存在，不要随意删除 |
 | `spool/BOOX-*.pdf` | 电脑保留的打印 PDF | 可能包含用户文档；不自动清理 |
 | `spool/job-*.json` | 任务状态、标题、文件、设备路径 | 可能包含文档标题与地址；不直接公开 |
-| `logs/printer.log`、`printer-error.log` | 打印 Node 进程 stdout / stderr | 启动脚本重定向；重启会覆盖，不是自动轮转 |
+| `logs/printer.log`、`printer-error.log` | 打印 Node 进程 stdout / stderr | 集成服务以追加方式记录 |
 | `logs/images.log`、`images-error.log` | 图片桥接 stdout / stderr | 记录启动/进程错误；不承诺逐帧性能明细 |
 | `logs/install-printer.log` | 安装打印机 PowerShell transcript | 追加模式 |
 | `logs/*.pid` | 启动脚本保存的进程号 | PID 可能复用；停止前须校验命令行 |
@@ -77,7 +106,8 @@ Get-Content logs/images-error.log -Tail 50
 
 | 现象 | 检查与处理 |
 |---|---|
-| 打印列表没有 BOOX Max | 检查 8631 健康接口；重新运行 Install-Printer.cmd 并完成系统 UAC；不必改默认打印机 |
+| Chrome 只列出常用打印机或“另存为 PDF” | 打开 BOOX Max 图片发送器，按 Ctrl+P，在“目标打印机”下点“查看更多”，选择 BOOX Max。若设备已按空闲计时停止，在 BOOX 接收应用中点“启动接收”。 |
+| Windows 打印机列表没有 BOOX Max | 确认图片发送器显示“打印已就绪”，再运行 Install-Printer.cmd，按系统提示安装队列。 |
 | BOOX 显示存储不可用 | 关闭 USB 大容量存储共享，保留 USB 调试；确认设备存储已 mounted |
 | Wi-Fi 不通 | 同网段/非隔离网络、接收器已启用、设备未被系统强行停止；先 check-wifi，不先删除配对 |
 | 无线传输失败后没走 USB | 若上传已经开始，这是防止重复打开的设计；先查看 BOOX 与任务状态再重印 |

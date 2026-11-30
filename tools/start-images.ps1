@@ -1,6 +1,12 @@
 param([switch]$ServiceOnly)
 $ErrorActionPreference='Stop'
 $projectRoot=Split-Path $PSScriptRoot -Parent
+if(!$ServiceOnly){
+    $exe=Join-Path $projectRoot 'dist\BooxImages.exe'
+    if(!(Test-Path $exe)){& (Join-Path $PSScriptRoot 'build-images.ps1')}
+    Start-Process $exe -WorkingDirectory $projectRoot
+    return
+}
 $ready=$false
 try {$health=Invoke-RestMethod http://127.0.0.1:8633/health -TimeoutSec 2;$ready=$health.name -eq 'BOOX Max Images'} catch {}
 if(!$ready){
@@ -15,8 +21,3 @@ if(!$ready){
     }
 }
 if(!$ready){throw 'Image bridge did not become ready'}
-if(!$ServiceOnly){
-    $exe=Join-Path $projectRoot 'dist\BooxImages.exe'
-    if(!(Test-Path $exe)){& (Join-Path $PSScriptRoot 'build-images.ps1')}
-    Start-Process $exe -WorkingDirectory $projectRoot
-}

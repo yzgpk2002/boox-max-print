@@ -1,5 +1,7 @@
 import http from 'node:http';
 import fs from 'node:fs/promises';
+import {createWriteStream} from 'node:fs';
+import {Console} from 'node:console';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
@@ -12,6 +14,12 @@ import { repairPdfTitle } from './pdf-title.mjs';
 
 const exec = promisify(execFile);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const appOwned=process.argv.includes('--app-owned');
+let logger=console;
+if(appOwned){
+  await fs.mkdir(path.join(root,'logs'),{recursive:true});
+  logger=new Console(createWriteStream(path.join(root,'logs/printer.log'),{flags:'a'}),createWriteStream(path.join(root,'logs/printer-error.log'),{flags:'a'}));
+}
 const port = Number(process.env.BOOX_PORT ?? 8631);
 const uri = `ipp://127.0.0.1:${port}/ipp/print`;
 const spool = path.resolve(process.env.BOOX_SPOOL ?? path.join(root, 'spool'));
@@ -31,7 +39,7 @@ for (const name of await fs.readdir(spool)) {
     jobs.set(job.id, job); nextId = Math.max(nextId, job.id + 1);
   } catch (error) { console.error('Ignored invalid job metadata:', name, error.message); }
 }
-const log = (event, details = {}) => console.log(JSON.stringify({ time: new Date().toISOString(), event, ...details }));
+const log = (event, details = {}) => logger.log(JSON.stringify({ time: new Date().toISOString(), event, ...details }));
 const save = job => fs.writeFile(path.join(spool, `job-${job.id}.json`), JSON.stringify(job, null, 2));
 async function adbRun(args, timeout = 30000) {
   const result = await exec(adb, ['-s', serial, ...args], { timeout, maxBuffer: 1024 * 1024, windowsHide: true });
@@ -148,12 +156,20 @@ export async function dispatch(request, body) {
   return response(request, 0x0501, [], 'Operation not supported');
 }
 
+let stopping=false,activeRequests=0;
+async function finishWhenIdle(){
+  if(!stopping || activeRequests)return;
+  await delivery;
+  if(server.listening)server.close();
+}
 const server = http.createServer(async (req, res) => {
+  if(stopping){res.writeHead(503,{'Connection':'close'});res.end();return;}
   // Loopback only. A web page cannot use this API cross-origin: no CORS, no raw upload endpoint.
   if (req.headers.origin) { res.writeHead(403); res.end('Cross-origin requests are not supported'); return; }
   if (req.method === 'GET' && req.url === '/health') { res.setHeader('Content-Type','application/json'); res.end(JSON.stringify({ name:'BOOX Max', uri, jobs:[...jobs.values()].slice(-10) })); return; }
   if (req.method === 'GET' && req.url === '/') { res.setHeader('Content-Type','text/plain; charset=utf-8'); res.end('BOOX Max PDF printer is running. Select BOOX Max in your application print dialog.'); return; }
   if (req.method !== 'POST' || req.url !== '/ipp/print' || !String(req.headers['content-type']).startsWith('application/ipp')) { res.writeHead(404); res.end(); return; }
+  activeRequests++;
   try {
     const chunks = []; let size = 0;
     for await (const chunk of req) { size += chunk.length; if (size > maxBytes) { res.writeHead(413); res.end('Job exceeds 64 MB'); return; } chunks.push(chunk); }
@@ -162,10 +178,18 @@ const server = http.createServer(async (req, res) => {
     const reply = request.major === 1 || request.major === 2 ? await dispatch(request, bytes.subarray(request.bodyOffset)) : response({ ...request, major: 1, minor: 1 },0x0503,[],'Unsupported version');
     res.writeHead(200, { 'Content-Type':'application/ipp', 'Content-Length':reply.length }); res.end(reply);
   } catch(error) { log('request-error',{ message:error.message }); if (!res.headersSent) res.writeHead(400); res.end('Invalid IPP request'); }
+  finally{activeRequests--;void finishWhenIdle();}
 });
 server.requestTimeout = 180000;
 server.headersTimeout = 15000;
 server.maxConnections = 12;
-server.listen(port, '127.0.0.1', () => log('listening', { uri, spool, serial }));
-server.on('error', error => { console.error(error); process.exitCode = 1; });
+server.listen(port, '127.0.0.1', () => {
+  log('listening', { uri, spool, serial, appOwned });
+  if(appOwned){
+    process.stdin.once('end',()=>{stopping=true;void finishWhenIdle();});
+    process.stdin.resume();
+    process.stdout.on('error',()=>{});process.stdout.write('READY\n');
+  }
+});
+server.on('error', error => { logger.error(error); process.exitCode = 1; });
 setInterval(() => { for (const job of jobs.values()) if (job.state === 4 && Date.now()-job.created > 120000) { job.state=8; job.reason='aborted-by-system'; job.message='Document upload timed out'; save(job).catch(console.error); } }, 30000).unref();

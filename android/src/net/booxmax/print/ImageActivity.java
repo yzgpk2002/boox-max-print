@@ -17,7 +17,6 @@ public class ImageActivity extends Activity {
     @Override public void onCreate(Bundle saved) {
         super.onCreate(saved);
         getWindow().setFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN,WindowManager.LayoutParams.FLAG_FULLSCREEN);
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         FrameLayout root=new FrameLayout(this);
         canvas=new ImageCanvas();root.addView(canvas);
         controls=new LinearLayout(this);controls.setOrientation(LinearLayout.VERTICAL);controls.setBackgroundColor(Color.WHITE);
@@ -35,7 +34,11 @@ public class ImageActivity extends Activity {
         controls.setVisibility(View.GONE);setContentView(root);ImageSession.viewer=this;
     }
     private Button button(LinearLayout row,String title,final Runnable action){Button b=new Button(this);b.setText(title);b.setTextSize(18);row.addView(b,new LinearLayout.LayoutParams(0,-2,1));b.setOnClickListener(new View.OnClickListener(){public void onClick(View v){action.run();}});return b;}
-    void updateControls(){if(pause!=null)pause.setText(ImageSession.paused?"\u7ee7\u7eed":"\u6682\u505c");}
+    void updateControls(){
+        if(PrintReceiverService.running && !ImageSession.paused)getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        if(pause!=null)pause.setText(ImageSession.paused?"\u7ee7\u7eed":"\u6682\u505c");
+    }
     void showFrame(){if(canvas!=null){canvas.reset();updateControls();}}
     boolean fullRefresh(){
         if(canvas==null||!visible)return false;
